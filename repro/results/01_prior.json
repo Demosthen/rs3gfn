@@ -1,0 +1,81 @@
+{
+  "config": {
+    "num_samples": 64000,
+    "subsample": 1000,
+    "batch_size": 512,
+    "max_length": 202,
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "out": "repro/results/01_prior.json"
+  },
+  "seeds": [
+    {
+      "seed": 0,
+      "generated": 64000,
+      "subsampled": 1000,
+      "validity": 0.996,
+      "unique": 996,
+      "seh": 0.477980428241528,
+      "diversity": 0.8780454653041682,
+      "sa": 2.9975489373371094,
+      "qed": 0.6861557442227177,
+      "mol_weight": 363.83086947791173
+    },
+    {
+      "seed": 1,
+      "generated": 64000,
+      "subsampled": 1000,
+      "validity": 0.997,
+      "unique": 997,
+      "seh": 0.47934587440842735,
+      "diversity": 0.8745358529437585,
+      "sa": 3.026406493404781,
+      "qed": 0.6960539825589778,
+      "mol_weight": 369.38690471414253
+    },
+    {
+      "seed": 2,
+      "generated": 64000,
+      "subsampled": 1000,
+      "validity": 0.997,
+      "unique": 997,
+      "seh": 0.48745524174533783,
+      "diversity": 0.8751035970912953,
+      "sa": 3.0152806047147793,
+      "qed": 0.6958271687869669,
+      "mol_weight": 363.16261985957885
+    }
+  ],
+  "paper": {
+    "seh": [
+      0.482,
+      0.003
+    ],
+    "diversity": [
+      0.877,
+      0.001
+    ],
+    "sa": [
+      3.035,
+      0.022
+    ],
+    "qed": [
+      0.685,
+      0.007
+    ],
+    "mol_weight": [
+      368.98,
+      2.61
+    ]
+  },
+  "verdicts": {
+    "seh": true,
+    "diversity": true,
+    "sa": true,
+    "qed": true,
+    "mol_weight": true
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "config": {
+    "num_samples": 2000,
+    "batch_size": 500,
+    "max_length": 202,
+    "env": "zincfrag_hb",
+    "max_steps": 3,
+    "num_workers": 16,
+    "seed": 0,
+    "out": "repro/results/03_retro_cost.json"
+  },
+  "n_sampled": 2000,
+  "n_valid": 1990,
+  "sample_rate_per_s": 208.41836880470493,
+  "evaluator_setup_s": 0.383314847946167,
+  "retro_total_s": 33.59772968292236,
+  "retro_ms_per_molecule": 16.88328124769968,
+  "positive_ratio": 0.018090452261306532,
+  "paper_prior_positive_enamine": 0.299
+}
