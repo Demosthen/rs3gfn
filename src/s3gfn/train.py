@@ -428,6 +428,13 @@ class SynthSmilesTrainer():
                 valid_smiles = [smis for flag, smis in zip(positive, valid_smiles) if flag]
                 replay_synthesizability = synthesizability[positive.bool()]
 
+                # A strict building block library can leave a batch with no
+                # synthesizable samples at all. The RTB loss would then average
+                # over an empty tensor and come out NaN. The negatives are
+                # already stored above, so just skip the on-policy update.
+                if valid_seqs.shape[0] == 0:
+                    continue
+
             if self.training_mode == "reward_shaping":
                 valid_reward = valid_reward * positive
 
@@ -837,7 +844,10 @@ if __name__ == "__main__":
 
     parser.add_argument("--sa_threshold", type=float, default=4.0, help="synthetic-accessibility threshold")
     parser.add_argument("--use_retrosynthesis", action="store_true", help="check synthesizability with retrosynthesis")
-    parser.add_argument("--retro_env", type=str, default="stock_hb", choices=["stock", "stock_curated", "stock_hb"], help="retrosynthesis environment")
+    # The upstream choices are all Enamine Stock environments. ZINCFrag is the
+    # public building block library (data/README.md), so it needs its own names
+    # rather than being passed off as "stock".
+    parser.add_argument("--retro_env", type=str, default="stock_hb", choices=["stock", "stock_curated", "stock_hb", "zincfrag_hb", "zincfrag_curated"], help="retrosynthesis environment; must match a directory under data/envs")
     parser.add_argument("--retro_steps", type=int, default=2, help="maximum retrosynthesis steps")
 
     parser.add_argument("--aux_coefficient", type=float, default=0.0001, help="contrastive auxiliary-loss coefficient")
