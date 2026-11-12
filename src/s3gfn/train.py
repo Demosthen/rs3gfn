@@ -104,7 +104,7 @@ def _load_runtime_dependencies():
     global np, pd, math, torch, Chem, Crippen, rdMolDescriptors
     global FilterCatalog, FilterCatalogParams
     global AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup
-    global VinaReward, get_scores
+    global get_scores
     global calculate_molecular_diversity, compute_diverse_top_k, ReplayBuffer
     global sascore, SynthesizabilityEvaluator, wandb
 
@@ -117,7 +117,6 @@ def _load_runtime_dependencies():
     from rdkit import Chem
     from rdkit.Chem import Crippen, rdMolDescriptors
     from rdkit.Chem.FilterCatalog import FilterCatalog, FilterCatalogParams
-    from rxnflow.tasks.unidock_vina import VinaReward
     from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup
 
     if __package__:
@@ -264,6 +263,11 @@ class SynthSmilesTrainer():
 
         self.vina = None
         if self.task.is_docking:
+            # Imported lazily: rxnflow.tasks.unidock_vina pulls in openbabel and
+            # unidock_tools at module level, which the non-docking tasks (e.g. seh)
+            # do not need and which are awkward to install.
+            from rxnflow.tasks.unidock_vina import VinaReward
+
             validate_task_inputs(self.task)
             pdb_path, ref_ligand_path = docking_input_paths(self.task)
             self.vina = VinaReward(protein_pdb_path=str(pdb_path), center=None, ref_ligand_path=str(ref_ligand_path), search_mode="balance")
