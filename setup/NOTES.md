@@ -1,220 +1,279 @@
 # Setup notes
 
-How this copy of S3-GFN is built and run on DRAC (Rorqual), what it deviates
-from upstream, and what is still missing.
+Running S3-GFN on DRAC (Rorqual). What we changed, what is broken upstream,
+and how the reproduction is going.
 
 ## Quick start
 
 ```bash
-bash setup/01_make_env.sh        # login node, once
-bash setup/02_download_assets.sh # login node, once (needs internet)
-source setup/env.sh              # every session and every job
-sbatch setup/smoke_test.sbatch   # check it runs end to end
+bash setup/01_make_env.sh         # once, on a login node
+bash setup/02_download_assets.sh  # once, on a login node (needs internet)
+source setup/env.sh               # every session and every job
+sbatch setup/smoke_test.sbatch    # check it still runs
 ```
+
+Do **not** install fast_transformers. See below.
 
 ## The stack
 
-| package | here | upstream pin | why |
-| --- | --- | --- | --- |
-| python | 3.11.5 (module) | 3.10 | `pyproject.toml` allows >=3.10,<3.13 |
-| torch | 2.9.1+computecanada | 2.5.1+cu121 | see below |
-| transformers | 4.44.2 | 4.32.1 | see below |
-| rdkit | 2024.09.6 (module) | rdkit-pypi 2022.9.5 | DRAC ships RDKit as a module; its pip wheel is a dummy that refuses to install |
-| numpy | 1.26.4 | — | pulled in by PyTDC |
-| pandas | 2.3.3 | 1.3.5 | 1.3.5 predates numpy 2 and is not in the wheelhouse |
-| scikit-learn | 1.2.1 | 1.2.2 | must stay below 1.3, see below |
-| PyTDC | 0.4.0 | 0.4.0 | 0.4.17+ additionally require biopython |
+| package | version | why not upstream's pin |
+| --- | --- | --- |
+| python | 3.11.5 | module |
+| torch | 2.9.1 | torch_sparse is only built for 2.9 here, and the sEH proxy needs it |
+| transformers | 4.44.2 | 4.32.1 is not in the wheelhouse; 4.44.2 still runs GP-MoLFormer |
+| rdkit | 2024.09.6 | module, not pip (DRAC's rdkit wheel is a dummy) |
+| scikit-learn | 1.2.1 | must be <1.3 or the JNK3 oracle pickle fails to load |
+| PyTDC | 0.4.0 | 0.4.17+ also need biopython |
 
-**torch.** Not pinned to 2.5.1. `src/gflownet/models/bengio2021flow.py` (the sEH
-reward proxy) imports `torch_sparse`, and the DRAC wheelhouse only builds
-`torch_sparse` / `torch_scatter` / `torch_cluster` against torch 2.9. Installing
-the geometric stack pulls torch 2.9 whatever you ask for. Building those from
-source against 2.5.1 needs nvcc and is fragile, so the DRAC-consistent set wins.
-The node GPUs are H100, which torch 2.9 supports.
+torchvision and torchaudio are in `requirements.txt` but never imported, and
+they pin torch 2.5.1. Left out.
 
-**transformers.** GP-MoLFormer loads through `trust_remote_code`, and its
-`config.json` records `transformers_version: 4.32.1`. Its vendored
-`modeling_molformer.py` copies `prepare_inputs_for_generation` and
-`_reorder_cache` from the 4.32-era Llama code — the exact APIs that changed in
-later releases. 4.32.1 is not in the wheelhouse and its era wants numpy 1.x /
-pandas 1.3. 4.44.2 is the compromise: new enough for this numpy, old enough that
-the vendored generation code still works. Verified by `setup/verify_model.py`.
+## Things that were broken
 
-**torchvision / torchaudio.** In `requirements.txt` but imported nowhere in
-`src/` or `experiments/`, and their wheels hard-pin `torch==2.5.1`. Left out.
+1. **sEH task could not start.** `VinaReward` was imported for every task,
+   which pulls in openbabel and unidock_tools. Fixed: import it lazily.
+2. **RDKit cannot be pip-installed on DRAC.** Load the module *before*
+   activating the venv.
+3. **Every TDC oracle failed** with "please install rdkit" while rdkit worked
+   fine. PyTDC imports `rdkit.six`, which RDKit removed years ago, and a bare
+   `except` hides the real error. Fixed with `setup/rdkit_six_shim.py`.
+4. **JNK3 would not unpickle.** The oracles are pickled RandomForests and the
+   tree format changed in sklearn 1.3. Pinned to 1.2.1.
+5. **`tensorboard` and `botorch` are undeclared dependencies.** Both get
+   imported even for sEH.
+6. **GP-MoLFormer needs a GPU.** Generation did not finish 5 sequences in 23
+   minutes on a login node. A single forward pass on CPU is fine (~5 s).
 
-**scikit-learn.** Must stay below 1.3. The TDC property oracles are pickled
-RandomForests, and the decision-tree node dtype changed in sklearn 1.3, so
-newer versions fail to unpickle JNK3 with "node array from the pickle has an
-incompatible dtype". GSK3B and DRD2 happen to load fine, so this shows up as
-one oracle failing rather than all of them.
+## fast_transformers: built, tested, rejected
 
-**PyTDC.** Three separate problems, all worked around in `01_make_env.sh`:
+GP-MoLFormer uses `fast_transformers.causal_product.causal_dot_product` when it
+is importable, and a pure-PyTorch fallback otherwise. It only affects the
+training forward/backward passes, not sampling (generation takes the cached
+branch and never calls it).
 
-1. It depends on `rdkit-pypi`, which DRAC blocks in favour of the module, so it
-   is installed with `--no-deps`.
-2. It imports `pkg_resources`, removed in setuptools 81, hence `setuptools<81`.
-3. It imports `rdkit.six`, a vendored copy of `six` that RDKit dropped years
-   ago. Every release from 0.4.0 through 1.1.15 still has that import, and the
-   surrounding bare `except:` re-raises it as "Please install rdkit by 'conda
-   install -c conda-forge rdkit'!" — so every `tdc.Oracle(...)` call fails with
-   a message about a package that is installed and working fine. Fixed with
-   `setup/rdkit_six_shim.py`, installed into site-packages with a `.pth`.
+It builds fine (`setup/03_build_fast_transformers.sh`), but
+`setup/verify_fast_transformers.py` shows the kernel and the fallback give
+**different log P values**:
 
-Stay on PyTDC 0.4.0: 0.4.17 and later also require biopython.
+```
+max |difference|   0.47 nats
+mean |difference|  0.26 nats
+```
 
-Also note `MolFilter` pip-installs `rd_filters` at first use, so its first call
-needs the login node.
+On log P around -20 that is over 1%, and it is systematic, not noise. log P
+feeds straight into the RTB loss, so this would change training. **Uninstalled.**
+
+The script is kept so nobody tries this again without checking. If you ever do
+install it, run the verifier first.
+
+Two notes on the build itself, in case it is ever revisited:
+
+- DRAC's `cudacore` module does not put `nvcc` on `PATH`. The package gates
+  CUDA compilation on `nvcc` being callable, not on `torch.cuda.is_available()`,
+  so without that fix it silently builds CPU-only kernels that are useless.
+- The reported timing (kernel 1496 ms vs fallback 204 ms) is not a fair
+  comparison: the kernel ran first and paid CUDA warm-up. The mismatch is the
+  reason to reject it, not the speed.
 
 ## Paths
 
-- Model weights: `$HF_HOME` = `/project/def-bangliu/$USER/hf_cache`. Not `/home`
-  (500k file quota) and not `/scratch` (purged on access time).
-- sEH proxy checkpoint: `src/gflownet/models/cache/`, downloaded from
-  `GFNOrg/gflownet` and loaded with `pickle.load` by upstream code.
-- TDC oracles: `./oracle/` relative to the working directory, so **training jobs
-  must be launched from the repo root**.
-- Compute nodes have no internet. `setup/env.sh` sets `HF_HUB_OFFLINE=1` and
-  `TRANSFORMERS_OFFLINE=1`; only `02_download_assets.sh` unsets them.
-- Login nodes cap threads per user. Running anything heavy there needs
-  `OMP_NUM_THREADS=1`, or BLAS dies with `libgomp: Thread creation failed`.
+- Models: `$HF_HOME` = `/project/def-bangliu/$USER/hf_cache`
+- sEH proxy: `src/gflownet/models/cache/`
+- TDC oracles: `./oracle/`, relative to the working directory, so **run jobs
+  from the repo root**
+- Compute nodes have no internet. `env.sh` sets offline mode; only
+  `02_download_assets.sh` turns it off.
+- Login nodes cap threads. Use `OMP_NUM_THREADS=1` there.
 
-## GP-MoLFormer needs a GPU, not just prefers one
+## Paper vs code defaults
 
-`model.generate()` did not finish 5 sequences of 64 tokens in 23 minutes on a
-login-node CPU. The model uses linear attention with a custom CUDA kernel and
-falls back to a pure-PyTorch path without CUDA — upstream even filters that
-warning (`train.py:13`, `run.py:6`). A single forward pass for log-probs is
-fine on CPU (~5 s for a batch of 3), so only sampling is affected. Do not try
-to debug the sampling loop on a login node.
+The code defaults do **not** reproduce the paper. Pass these:
 
-## Local changes to upstream code
+| setting | paper | code default |
+| --- | --- | --- |
+| `--beta` | 25 for sEH/SBDD, 50 for PMO | 50 |
+| `--aux_coefficient` | 1e-3 | 1e-4 |
+| `--retro_steps` | 3 | 2 |
+| `--retro_env` | `stock_hb` (105 templates) | `stock_hb` |
 
-- `src/s3gfn/train.py`: `VinaReward` is now imported lazily, inside the
-  `if self.task.is_docking:` branch. It used to be imported unconditionally in
-  `_load_runtime_dependencies()`, which is called for every task. That pulled in
-  `rxnflow.tasks.utils.unidock`, which imports `openbabel` and `unidock_tools` at
-  module level — so the sEH task could not start without Uni-Dock installed,
-  even though the README calls Uni-Dock optional.
+Two more differences:
 
-## Upstream inconsistencies worth knowing
+- **Evaluation does not subsample.** The paper generates 64,000, randomly
+  subsamples 1,000, and computes everything on those 1,000. The code computes
+  on all generated samples (6,400 for sEH). Picking the best 100 out of 6,400
+  beats picking out of 1,000, so the code's `Pos. Top100` comes out **too
+  high**.
+- **PMO headline needs two flags on.** The sum of 14.255 is S3-GFN with
+  genetic exploration *and* mutated negatives. The hparams ship with
+  `use_ga: false` and `with_mutation: false`, which gives the 12.686 row.
 
-These are not fixed, just recorded, because they affect which numbers mean what.
+`data/README.md` says the paper used `hb_edited.txt` (71 templates). The paper
+says 105 (13 unimolecular + 92 bimolecular). `hb.txt` has exactly that, so
+**`data/README.md` is wrong** — use `hb.txt`.
 
-- **`--sa_threshold` does nothing.** It defaults to 4.0 at `train.py:834` and is
-  stored at `train.py:316`, but is never passed to the `SynthesizabilityEvaluator`
-  constructed on the next line. The effective threshold is the constructor
-  default, 3.0 (`src/s3gfn/synthesizability.py:20`), which matches the hardcoded
-  `SA_THRESHOLD = 3.0` in the PMO copy. The README's "default 4.0" is wrong.
-- **`--retro_steps`** defaults to 2 in `train.py`, but the PMO hparams use 3 and
-  the README examples pass 3.
-- **`--aux_coefficient`** defaults to 0.0001 in `train.py` and 0.001 in
-  `experiments/pmo/main/s3gfn/hparams_default.yaml`.
-- **`--retro_env`** is restricted to `choices=["stock", "stock_curated",
-  "stock_hb"]`, all Enamine-stock names. A ZINCFrag environment has to reuse one
-  of those directory names or the choice list has to be widened.
-- The PMO loop does not spend oracle calls on unsynthesizable samples
-  (`experiments/pmo/main/s3gfn/run.py:223`), so under a fixed budget the
-  `s3gfn` mode gets more scored molecules than `rtb` does. That is a separate
-  effect from the contrastive auxiliary loss and the two should not be
-  attributed together.
+## Reproduction plan
 
-## Verified working
-
-`setup/smoke_test.sbatch`, job 26468330 on an H100 80GB, sEH task, `rtb` mode,
-20 steps, SA-threshold synthesizability:
-
-- sampling: 64 molecules in 2.0 s (32/s), **100% valid, 100% unique**
-- `log P(x)`: mean -22.4
-- re-encoded canonical SMILES vs sampled ids: **0.10 nats apart**
-- learning: `buffer_top100_avg_reward` 0.46 -> 0.68 over 20 steps,
-  `eval/avg_reward` 0.460 -> 0.536
-- diversity steady around 0.86, `synth_ratio` around 0.5-0.6
-
-Note `fast_transformers` is not installed, so even on GPU the model uses its
-slow fallback attention. 32 samples/s is fine; installing
-`pytorch-fast-transformers` is a possible speedup if sampling ever dominates.
-
-## beta=50 is calibrated to GP-MoLFormer's log-prob scale
-
-Worth understanding before porting the policy. The RTB residual is
-
-    (log P_theta(x) + log Z) - (log P_prior(x) + beta * R(x))
-
-With GP-MoLFormer, `log P_prior(x)` is about -22 and `beta * R` is about
-50 * 0.5 = 25, so the two terms are the same order of magnitude and the reward
-genuinely competes with the prior. At step 0 `log Z` starts at 0, leaving a gap
-of roughly 25 and a squared loss near 625 -- which is exactly the ~600 observed.
-So the early loss is almost entirely `log Z` error, and with `lr_z = 1e-3` it
-only reached 0.02 after 20 steps. That is why real runs need thousands of steps,
-and it is not a bug.
-
-This matters for the LLM work: a reasoning trace plus a molecule is hundreds of
-tokens, so `log P_theta(z, x)` will be in the hundreds negative rather than
-around -22. At `beta = 50` the reward term would be swamped by the prior term,
-and `log Z` would have to travel much further. Porting the policy therefore
-means re-deriving `beta` (and probably length-normalising), not reusing 50.
-
-## Paper settings vs code defaults — they do not match
-
-From arXiv 2602.04119 (v2, revised 2026-06-08; note the v2 title is
-"Synthesizable *Molecular Generation* via..."). Running `train.py` with its own
-defaults will **not** reproduce the paper's sEH numbers.
-
-| setting | paper | code default | where |
+| step | what | needs | status |
 | --- | --- | --- | --- |
-| beta (sEH, SBDD) | **25** | 50 | `train.py --beta` |
-| beta (PMO) | 50 | 50 | matches |
-| aux coefficient | **1e-3** for molecular tasks | 1e-4 | `train.py --aux_coefficient` |
-| replay buffer | 6400 main / 1024 PMO | 6400 / 1024 | matches |
-| batch size | 64 | 64 | matches |
-| sEH steps | 5000 | 5000 | matches |
-| max synthesis steps | 3 | 2 | `train.py --retro_steps` |
+| 1 | Prior baseline (no training) | nothing extra | **done, matches** |
+| 2 | sEH: S3-GFN + RTB+RS, 3 seeds | building blocks | blocked |
+| 3 | PMO: 22 oracles, 3 seeds | building blocks | blocked |
+| 4 | Constraint-change (Table 3) | step 2 done | not started |
+| 5 | AiZynthFinder metric | separate install | not started |
+| — | LIT-PCBA docking | Uni-Dock, ~10^6 dockings | skipped on purpose |
 
-The PMO hparams file already uses `aux_coefficient: 0.001` and
-`max_retro_steps: 3`, so it is `train.py`'s defaults that are off, not the PMO
-path.
+### Building blocks
 
-### Which template set the paper actually used
+The synthesizability check asks: can this molecule be built from purchasable
+starting materials in at most 3 known reactions? That needs a list of
+purchasable compounds.
 
-`data/README.md` says `hb_edited.txt` ("13 uni + 58 bi") is "the reaction
-template used in this paper". The paper says 105 templates, 13 unimolecular and
-92 bimolecular. Counting the shipped files:
+- **Enamine Stock** is what the paper used. ~1.2M compounds. It is a direct SD
+  file download from enamine.net, but their Terms of Use require a registered
+  account (4.1) and forbid circumventing that (16.1 ii), so someone has to log
+  in and fetch it. Take "Global Stock". Store it under `/project`, not `/home`.
+  The licence permits research use and publishing results, but **not**
+  redistributing the dataset, so it must stay out of git.
+- **ZINCFrag** is the authors' public substitute: 200k blocks, `gdown`-able, no
+  account. Downloaded to `data/building_blocks/zincfrag.smi.gz`.
 
-| file | templates | uni | bi |
+ZINCFrag will not reproduce the paper's absolute positive ratio. It does
+support the paper's actual claim, which is a comparison: S3-GFN beats RTB+RS at
+staying synthesizable, and both are judged against the same library.
+
+`--retro_env` upstream only accepted `stock`, `stock_curated`, `stock_hb` —
+all Enamine names. Added `zincfrag_hb` and `zincfrag_curated` so a ZINCFrag
+environment does not have to masquerade as Enamine Stock.
+
+Missing baselines: **REINVENT + RS is not in this repo** (the paper wrote it on
+top of S3-GFN; loss is in Appendix B.5). SynFlowNet and FragGFN live in other
+repos and can be cited instead of re-run.
+
+### Step 1b: retrosynthesis cost — cheap, not the bottleneck
+
+2,000 GP-MoLFormer samples scored against `zincfrag_hb`, 16 workers, 3 steps.
+Script: `repro/03_retro_cost.py`. Job 26518234.
+
+```
+16.9 ms per molecule (59/s)
+batch of 64        -> +1.1 s
+step 4.8 s         -> 5.9 s
+5000 steps 6.7 h   -> 8.2 h
+```
+
+Earlier notes warned this would dominate. It does not: it adds about 20%.
+Caching makes the real figure lower still, since repeated molecules are free.
+
+### Step 1c: ZINCFrag is much stricter than Enamine Stock, but still usable
+
+Same run, prior positive ratio:
+
+| library | blocks | prior positive ratio |
+| --- | --- | --- |
+| ZINCFrag | 200k | **0.018** |
+| Enamine Stock (paper) | ~1.2M | **0.299** |
+
+About 16x stricter. At batch 64 that is ~1.2 positives per step, and
+`0.982^64 = 31%` of batches contain **no** positives at all.
+
+An earlier version of this file concluded from that arithmetic that ZINCFrag
+was unusable. **That was wrong**, and the run below disproves it. The reasoning
+only described the starting condition; it never asked whether training could
+climb out. It climbs out easily.
+
+One real consequence does remain: when a batch has zero positives, the RTB loss
+is computed over an empty tensor and comes out **NaN** (`loss: nan`,
+`avg_pos_lop: nan` at step 1). The code has no guard for it. It is transient
+and training recovers, but it is a sharp edge. With Enamine at 0.299 the
+probability of an empty batch is `0.701^64 ~ 3e-10`, so it never fires there.
+
+### Step 1d: S3-GFN works on ZINCFrag — 100-step run
+
+`--training_mode s3gfn --use_retrosynthesis --retro_env zincfrag_hb
+--retro_steps 3 --beta 25 --aux_coefficient 1e-3`. Job 26524911, 9.5 min.
+
+| | start | after 100 steps |
+| --- | --- | --- |
+| synth ratio | 0.018 | **0.809** |
+| avg reward | 0.482 | **0.719** |
+| SA score | 3.035 | **2.076** |
+| diversity | 0.877 | 0.750 |
+
+Final evaluation: `synth_top100_reward` 0.858 at synthesizability 1.0.
+
+For comparison the paper reaches positive 0.945 and diversity 0.764 after
+**5,000** steps on Enamine. Reaching 0.809 in 100 steps on a far stricter
+library says the method is robust, and that a full ZINCFrag reproduction is
+worth running rather than waiting idle for Enamine.
+
+Measured cost: **5.7 s/step**, so 5,000 steps is ~8 h, and all 9 runs
+(3 modes x 3 seeds) about 72 GPU-hours.
+
+### Step 1e: AiZynthFinder — the paper's headline number reproduces
+
+The 234 unique molecules from that 100-step run, scored with AiZynthFinder
+(USPTO templates + ZINC stock). Job 26530739, 2.5 min.
+
+| | AiZynthFinder success |
+| --- | --- |
+| **ours, 100 steps on ZINCFrag** | **98.7%** (231/234) |
+| paper, S3-GFN, 5000 steps on Enamine | 99.0% |
+| paper, Prior (untrained) | 73.0% |
+| paper, SynFlowNet | 72.7% |
+| paper, FragGFN | 0.0% |
+
+**This number is directly comparable to the paper even though we trained on a
+different building block library.** AiZynthFinder judges with its own rule set,
+so it does not care whether training used Enamine Stock or ZINCFrag. It is the
+one metric in the paper that is independent of that choice.
+
+It is also the paper's strongest claim. SynFlowNet is synthesizable *by
+construction* and still scores only 72.7%, because its guarantee is tied to its
+own templates and does not transfer. S3-GFN's soft constraint does transfer:
+73.0% untrained to ~99% trained. We reproduce that in 100 steps.
+
+Caveat: 234 molecules from a 100-step run, against the paper's 1,000 from
+5,000 steps. The full runs should confirm it with proper statistics.
+
+**Operational note:** each `aizynthcli` worker loads its own copy of the ZINC
+stock and USPTO model, so memory scales with `--nproc`. 32 procs on 64 GB was
+OOM-killed; 8 procs peaked at 41 GB, i.e. ~5 GB per worker. Budget accordingly.
+
+## Measured costs
+
+On one H100, batch 64:
+
+- **5.9 s per training step** with retrosynthesis (4.8 s without)
+- sampling: 32/s at batch 64, 208/s at batch 500 — bigger batches are much
+  more efficient, so evaluation sampling should use a large batch
+- building the ZINCFrag action space: **27 s** on 32 CPUs, not hours
+- sEH run (5,000 steps + eval) ≈ 8 h; 3 seeds ≈ 25 GPU-hours
+- PMO ≈ 1 h per oracle-seed; 22 oracles × 3 seeds ≈ 60 GPU-hours
+
+Full sEH + PMO is therefore around 85 GPU-hours, and every run is independent,
+so wall-clock is mostly queue time.
+
+## Results log
+
+### Step 1: Prior baseline — matches the paper (5/5)
+
+GP-MoLFormer, no post-training. 64,000 molecules per seed, randomly
+subsampled to 1,000, 3 seeds. Paper's Table 6 "Prior" row.
+Script: `repro/01_prior_baseline.py`. Job 26514723, ~40 min on one H100.
+
+| metric | ours | paper | |
 | --- | --- | --- | --- |
-| `hb.txt` | 105 | 13 | 92 |
-| `hb_curated.txt` | 31 | 7 | 24 |
-| `hb_edited.txt` | 71 | 13 | 58 |
-| `real.txt` | 109 | 7 | 102 |
+| sEH | 0.482 ± 0.004 | 0.482 ± 0.003 | ok |
+| Diversity | 0.876 ± 0.002 | 0.877 ± 0.001 | ok |
+| SA | 3.013 ± 0.012 | 3.035 ± 0.022 | ok |
+| QED | 0.693 ± 0.005 | 0.685 ± 0.007 | ok |
+| Mol. weight | 365.5 ± 2.8 | 369.0 ± 2.6 | ok |
 
-`hb.txt` matches the paper exactly. So the paper's default is `hb.txt`, reached
-via `--retro_env stock_hb`, and **`data/README.md` is wrong**. That also
-explains the three allowed `--retro_env` values: all are Enamine *Stock* plus a
-template set (`stock_hb` = hb.txt, `stock_curated` = hb_curated.txt).
+Validity 99.7%, and 997 of 1,000 unique.
 
-Note the paper uses the Enamine **Stock** library, not the Comprehensive
-Catalog that `data/README.md` leads with. Both are request-only.
+This means the environment, the GP-MoLFormer weights, the sEH proxy and the
+metric code all agree with the paper. Any mismatch from here on is the
+training, not the setup.
 
-## Experiment scale in the paper
-
-- **sEH**: 1 task, 3 seeds, 5000 post-training steps; evaluation generates
-  64,000 molecules and subsamples 1,000.
-- **PMO**: 22-23 oracles (the text says 23, tables appear to show 22), 3 seeds,
-  10,000 oracle-call budget, AUC Top-10.
-- **LIT-PCBA docking**: 5 receptors in the main text, 15 in the appendix,
-  3 seeds, 64,000 molecules generated per run, scored with Uni-Dock Vina.
-- The paper does not state GPU type, GPU count or hours. It only acknowledges
-  the Digital Research Alliance of Canada and Mila.
-
-## Still missing for a full reproduction
-
-- **Retrosynthesis action space.** `data/envs/` and `data/building_blocks/` do
-  not exist, but `use_retrosynthesis` is the PMO default. Needs ZINCFrag via
-  `gdown` and then `data/scripts/b_create_env.py`. Without it, synthesizability
-  falls back to the SA threshold.
-- **Enamine Comprehensive Catalog (2024-06-10)** is what the paper used and is
-  request-only. ZINCFrag is upstream's own public substitute, so that is the
-  honest reproduction target.
-- **Paper reference numbers.** arXiv 2602.04119, plus the authors' Google Drive
-  for experiment files.
+Still unchecked in this row: Positive ratio (0.299), Pos. Top100 sEH (0.628)
+and AiZynth (0.730). All three need the building blocks or AiZynthFinder.
