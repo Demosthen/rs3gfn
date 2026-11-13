@@ -104,7 +104,7 @@ def _load_runtime_dependencies():
     global np, pd, math, torch, Chem, Crippen, rdMolDescriptors
     global FilterCatalog, FilterCatalogParams
     global AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup
-    global VinaReward, get_scores
+    global get_scores
     global calculate_molecular_diversity, compute_diverse_top_k, ReplayBuffer
     global sascore, SynthesizabilityEvaluator, wandb
 
@@ -117,7 +117,6 @@ def _load_runtime_dependencies():
     from rdkit import Chem
     from rdkit.Chem import Crippen, rdMolDescriptors
     from rdkit.Chem.FilterCatalog import FilterCatalog, FilterCatalogParams
-    from rxnflow.tasks.unidock_vina import VinaReward
     from transformers import AutoModelForCausalLM, AutoTokenizer, get_linear_schedule_with_warmup
 
     if __package__:
@@ -264,6 +263,11 @@ class SynthSmilesTrainer():
 
         self.vina = None
         if self.task.is_docking:
+            # Imported lazily: rxnflow.tasks.unidock_vina pulls in openbabel and
+            # unidock_tools at module level, which the non-docking tasks (e.g. seh)
+            # do not need and which are awkward to install.
+            from rxnflow.tasks.unidock_vina import VinaReward
+
             validate_task_inputs(self.task)
             pdb_path, ref_ligand_path = docking_input_paths(self.task)
             self.vina = VinaReward(protein_pdb_path=str(pdb_path), center=None, ref_ligand_path=str(ref_ligand_path), search_mode="balance")
@@ -423,6 +427,13 @@ class SynthSmilesTrainer():
                 valid_seqs = valid_seqs[positive.bool()]
                 valid_smiles = [smis for flag, smis in zip(positive, valid_smiles) if flag]
                 replay_synthesizability = synthesizability[positive.bool()]
+
+                # A strict building block library can leave a batch with no
+                # synthesizable samples at all. The RTB loss would then average
+                # over an empty tensor and come out NaN. The negatives are
+                # already stored above, so just skip the on-policy update.
+                if valid_seqs.shape[0] == 0:
+                    continue
 
             if self.training_mode == "reward_shaping":
                 valid_reward = valid_reward * positive
@@ -833,7 +844,10 @@ if __name__ == "__main__":
 
     parser.add_argument("--sa_threshold", type=float, default=4.0, help="synthetic-accessibility threshold")
     parser.add_argument("--use_retrosynthesis", action="store_true", help="check synthesizability with retrosynthesis")
-    parser.add_argument("--retro_env", type=str, default="stock_hb", choices=["stock", "stock_curated", "stock_hb"], help="retrosynthesis environment")
+    # The upstream choices are all Enamine Stock environments. ZINCFrag is the
+    # public building block library (data/README.md), so it needs its own names
+    # rather than being passed off as "stock".
+    parser.add_argument("--retro_env", type=str, default="stock_hb", choices=["stock", "stock_curated", "stock_hb", "zincfrag_hb", "zincfrag_curated"], help="retrosynthesis environment; must match a directory under data/envs")
     parser.add_argument("--retro_steps", type=int, default=2, help="maximum retrosynthesis steps")
 
     parser.add_argument("--aux_coefficient", type=float, default=0.0001, help="contrastive auxiliary-loss coefficient")

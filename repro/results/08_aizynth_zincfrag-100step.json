@@ -1,0 +1,22 @@
+{
+  "config": {
+    "smiles_file": "outputs/retro-smoke/SEH/retro-smoke-seed42_final.csv",
+    "config": null,
+    "column": "smiles",
+    "limit": 1000,
+    "nproc": 8,
+    "label": "zincfrag-100step",
+    "out": "repro/results/08_aizynth_zincfrag-100step.json"
+  },
+  "label": "zincfrag-100step",
+  "n": 234,
+  "solved": 231,
+  "success_rate": 0.9871794871794872,
+  "seconds": 154.97511386871338,
+  "paper_seh": {
+    "S3-GFN": 0.99,
+    "Prior": 0.73,
+    "SynFlowNet": 0.727,
+    "FragGFN": 0.0
+  }
+}
