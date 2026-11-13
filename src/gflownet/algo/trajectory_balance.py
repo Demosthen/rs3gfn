@@ -72,7 +72,10 @@ def subTB(v: torch.Tensor, x: torch.Tensor):
 class SynthesizabilityEvaluator:
     def __init__(self, num_workers: int = 4, invalid: float = 0.0, max_size: int = 50_000, use_retrosynthesis: bool = False, sa_threshold: float = 4.0, env: str = 'stock', max_steps: int = 2):
         if use_retrosynthesis:
-            env_dir = Path('/network/scratch/k/kimh/projects/RxnFlow/data/envs/' + env)
+            # Resolve relative to this checkout: src/gflownet/algo/ -> repo root.
+            # Same pattern as src/s3gfn/synthesizability.py.
+            repo_root = Path(__file__).resolve().parents[3]
+            env_dir = repo_root / "data" / "envs" / env
             reaction_template_path = env_dir / "template.txt"
             building_block_path = env_dir / "building_block.smi"
             pre_computed_building_block_mask_path = env_dir / "bb_mask.npy"

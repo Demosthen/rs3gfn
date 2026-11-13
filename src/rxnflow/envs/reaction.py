@@ -101,6 +101,13 @@ class BiReaction(Reaction):
             rs = [(r[1], r[0]) for r in rs]
         return rs
 
+    def reverse_smi(self, product: RDMol, strict: bool = False) -> list[tuple[str, ...]]:
+        # Same block/molecule swap as reverse(); the retro search calls this one.
+        rs = super().reverse_smi(product, strict=strict)
+        if self.block_order == 0:
+            rs = [(r[1], r[0]) for r in rs]
+        return rs
+
 
 def _run_reaction(
     reaction: ChemicalReaction,

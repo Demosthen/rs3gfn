@@ -29,7 +29,9 @@ from rxnflow.envs.retrosynthesis import MultiRetroSyntheticAnalyzer, RetroSynthe
 from pathlib import Path
 from numpy.typing import NDArray
 
-env_dir = Path('/network/scratch/k/kimh/projects/RxnFlow/data/envs/stock')
+# Resolve relative to this checkout: src/gflownet/tasks/ -> repo root.
+# Same pattern as src/s3gfn/synthesizability.py.
+env_dir = Path(__file__).resolve().parents[3] / "data" / "envs" / "stock"
 reaction_template_path = env_dir / "template.txt"
 building_block_path = env_dir / "building_block.smi"
 pre_computed_building_block_mask_path = env_dir / "bb_mask.npy"
