@@ -4,6 +4,8 @@ import argparse
 from dataclasses import dataclass
 import logging
 import os
+import time
+import random
 from pathlib import Path
 
 
@@ -320,6 +322,19 @@ class SynthSmilesTrainer():
         self.sa_threshold = configs.sa_threshold
         self.synthesizability_evaluator = SynthesizabilityEvaluator(use_retrosynthesis=configs.use_retrosynthesis, env=configs.retro_env, max_steps=configs.retro_steps)
 
+        self.rm_reward_shaping = getattr(configs, "rm_reward_shaping", False)
+        self.rm_oversample = int(getattr(configs, "rm_oversample", 1))
+        self.rm_no_multiplier = getattr(configs, "rm_no_multiplier", False)
+        self.rm_select_temp = float(getattr(configs, "rm_select_temp", 0.0))
+        self._sample_rng = random.Random(configs.seed)
+
+        self.reward_model = None
+        if configs.reward_model_ckpt:
+            from s3gfn.reward_model import RewardModel
+            self.reward_model = RewardModel(self.device)
+            self.reward_model.load(configs.reward_model_ckpt)
+            self.reward_model.eval()
+
         self.training_mode = configs.training_mode
         self.aux_coefficient = configs.aux_coefficient
         
@@ -364,12 +379,13 @@ class SynthSmilesTrainer():
             tot_aux_loss = 0.0
 
             # sample new sequences
+            n_sample = self.batch_size * max(1, self.rm_oversample)
             with torch.no_grad():
                 seqs = self.model.generate(
                     # input_ids,
                     do_sample=True,
                     max_length=self.max_length,
-                    num_return_sequences=self.batch_size,
+                    num_return_sequences=n_sample,
                     temperature=self.sampling_temperature,
                     pad_token_id=self.tokenizer.pad_token_id,
                     eos_token_id=self.tokenizer.eos_token_id,
@@ -378,6 +394,32 @@ class SynthSmilesTrainer():
 
             # evaluate smiles
             smis = self.tokenizer.batch_decode(seqs, skip_special_tokens=True)
+            raw_synth_ratio = None
+            if self.rm_oversample > 1 and self.reward_model is not None:
+                pool_valid = [(i, s_) for i, s_ in enumerate(smis) if Chem.MolFromSmiles(s_) is not None]
+                seen_can = {}
+                for i, s_ in pool_valid:
+                    can = Chem.MolToSmiles(Chem.MolFromSmiles(s_), isomericSmiles=False)
+                    if can not in seen_can:
+                        seen_can[can] = i
+                pool_smis = list(seen_can.keys())
+                pool_idx = list(seen_can.values())
+                if len(pool_idx) >= self.batch_size:
+                    with torch.no_grad():
+                        pool_score = self.reward_model(pool_smis).cpu()
+                    if self.rm_select_temp > 0:
+                        probs = torch.softmax(pool_score / self.rm_select_temp, dim=0)
+                        keep_pos = torch.multinomial(probs, self.batch_size, replacement=False).tolist()
+                    else:
+                        keep_pos = torch.argsort(pool_score, descending=True)[: self.batch_size].tolist()
+                    keep_pos = sorted(keep_pos)
+                    metric_pos = self._sample_rng.sample(range(len(pool_idx)), self.batch_size)
+                    metric_smis = [pool_smis[i] for i in metric_pos]
+                    _t_metric0 = time.time()
+                    raw_synth_ratio = float(np.mean(self.synthesizability_evaluator.score_batch(metric_smis)))
+                    self._metric_retro_s = time.time() - _t_metric0
+                    seqs = seqs[[pool_idx[i] for i in keep_pos]]
+                    smis = [smis[pool_idx[i]] for i in keep_pos]
             all_scores = torch.tensor(get_scores(smis, mode=self.oracle, vina=self.vina, hist=self.vina_hist)).reshape(-1, self.num_metric).to(self.device)
             reward = all_scores[:, 0]
             if self.vina:
@@ -422,11 +464,12 @@ class SynthSmilesTrainer():
                 reward_negative = valid_reward[negative_indices]
                 self.negative_replay.add_batch(seqs_negative, smis_negative, reward_negative, synthesizability[negative_indices].tolist())
 
-            if self.training_mode == "s3gfn":
-                valid_reward = valid_reward[positive.bool()]
-                valid_seqs = valid_seqs[positive.bool()]
-                valid_smiles = [smis for flag, smis in zip(positive, valid_smiles) if flag]
-                replay_synthesizability = synthesizability[positive.bool()]
+            if self.training_mode == "s3gfn" and not self.rm_reward_shaping:
+                keep = positive.bool()
+                valid_reward = valid_reward[keep]
+                valid_seqs = valid_seqs[keep]
+                valid_smiles = [smis for flag, smis in zip(keep, valid_smiles) if flag]
+                replay_synthesizability = synthesizability[keep]
 
                 # A strict building block library can leave a batch with no
                 # synthesizable samples at all. The RTB loss would then average
@@ -438,7 +481,14 @@ class SynthSmilesTrainer():
             if self.training_mode == "reward_shaping":
                 valid_reward = valid_reward * positive
 
+            if self.reward_model is not None and not self.rm_no_multiplier:
+                with torch.no_grad():
+                    rm_score = self.reward_model(valid_smiles).to(valid_reward.device)
+                valid_reward = valid_reward * rm_score
+
             self.replay.add_batch(valid_seqs, valid_smiles, valid_reward, replay_synthesizability)
+
+
 
             self.model.train()
             ####### on-policy training with valid samples #######
@@ -523,6 +573,8 @@ class SynthSmilesTrainer():
                 "buffer_top100_synthesizability": top100_synthesizability,
                 "buffer_size": len(self.replay.heap),
                 "neg_replay_size": len(self.negative_replay.heap) if self.negative_replay else 0,
+                "raw_synth_ratio": raw_synth_ratio if raw_synth_ratio is not None else float(synthesizability.mean().item()),
+                "metric_retro_s": getattr(self, "_metric_retro_s", -1),
             }
 
             if self.task.is_docking:
@@ -532,7 +584,7 @@ class SynthSmilesTrainer():
             ######## Replay training #######
             replay_tb_loss, replay_aux_loss = 0.0, 0.0
             if len(self.replay.heap) >= self.replay_batch_size:
-                buf_inputs, buf_reward = self.replay.sample(self.replay_batch_size, self.device, reward_prioritized=True, replace=True)
+                buf_inputs, buf_reward, buf_synth = self.replay.sample(self.replay_batch_size, self.device, reward_prioritized=True, replace=True, return_synth=True)
                 buf_seqs = buf_inputs["input_ids"]
                 buf_smis = [self.tokenizer.decode(seq, skip_special_tokens=True) for seq in buf_seqs]
 
@@ -588,13 +640,15 @@ class SynthSmilesTrainer():
                     neg_seq_logprobs = seq_token_logprobs.sum(dim=1)
                     avg_neg_logp = neg_seq_logprobs.mean().item()
 
-                    pos_seq_logprobs = seq_logprobs
-                    neg_log_sum = torch.logsumexp(neg_seq_logprobs, dim=0) - math.log(max(neg_seq_logprobs.numel(), 1.0))
-                    aux_loss = -(pos_seq_logprobs - torch.logaddexp(pos_seq_logprobs, neg_log_sum)).mean()
+                    pos_mask = buf_synth > 0
+                    if pos_mask.any():
+                        pos_seq_logprobs = seq_logprobs[pos_mask]
+                        neg_log_sum = torch.logsumexp(neg_seq_logprobs, dim=0) - math.log(max(neg_seq_logprobs.numel(), 1.0))
+                        aux_loss = -(pos_seq_logprobs - torch.logaddexp(pos_seq_logprobs, neg_log_sum)).mean()
 
-                    replay_aux_loss = aux_loss.item()
+                        replay_aux_loss = aux_loss.item()
 
-                    loss = loss + (self.aux_coefficient * aux_loss)
+                        loss = loss + (self.aux_coefficient * aux_loss)
 
                 self.optimizer.zero_grad()
                 loss.backward()
@@ -847,8 +901,14 @@ if __name__ == "__main__":
     # The upstream choices are all Enamine Stock environments. ZINCFrag is the
     # public building block library (data/README.md), so it needs its own names
     # rather than being passed off as "stock".
-    parser.add_argument("--retro_env", type=str, default="stock_hb", choices=["stock", "stock_curated", "stock_hb", "zincfrag_hb", "zincfrag_curated"], help="retrosynthesis environment; must match a directory under data/envs")
+    parser.add_argument("--retro_env", type=str, default="stock", choices=["stock", "stock_inv", "stock_curated", "stock_hb", "zincfrag_hb", "zincfrag_curated"], help="retrosynthesis environment; must match a directory under data/envs")
     parser.add_argument("--retro_steps", type=int, default=2, help="maximum retrosynthesis steps")
+
+    parser.add_argument("--reward_model_ckpt", type=str, default=None, help="checkpoint for the learned synthesizability reward model; its score multiplies the task reward")
+    parser.add_argument("--rm_select_temp", type=float, default=0.0, help="softmax temperature for picking the batch from the oversampled pool; 0 = deterministic top-k, larger = more random")
+    parser.add_argument("--rm_no_multiplier", action="store_true", help="load the reward model for selection only; never multiply the reward by its score")
+    parser.add_argument("--rm_oversample", type=int, default=1, help="generate this many times batch_size, keep the top batch_size by reward-model score; reward itself is unchanged")
+    parser.add_argument("--rm_reward_shaping", action="store_true", help="in s3gfn mode, stop dropping unsynthesizable molecules from the on-policy batch; reward becomes reward * reward-model score for every molecule, while the contrastive auxiliary loss stays powered by the retrosynthesis verdict")
 
     parser.add_argument("--aux_coefficient", type=float, default=0.0001, help="contrastive auxiliary-loss coefficient")
 
