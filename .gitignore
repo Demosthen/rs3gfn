@@ -3,7 +3,7 @@ data/building_blocks/
 data/envs/
 data/experiments/
 data/LIT-PCBA/
-outputs/
+outputs
 logs/
 weights/
 wandb*
