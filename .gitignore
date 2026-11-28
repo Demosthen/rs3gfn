@@ -1,6 +1,8 @@
-src/gflownet/models/cache/
-data/building_blocks/
-data/envs/
+# No trailing slashes: in the git worktrees these three are symlinks to the
+# main checkout, and a pattern ending in / only matches a real directory.
+src/gflownet/models/cache
+data/building_blocks
+data/envs
 data/experiments/
 data/LIT-PCBA/
 outputs
