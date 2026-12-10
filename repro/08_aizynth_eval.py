@@ -54,7 +54,7 @@ def load_smiles(path, column="smiles", limit=None):
         return []
 
     first = lines[0].lower()
-    if "," in first and column in first:
+    if column in first.split(",")[0] or ("," in first and column in first):
         import csv
         with path.open() as fh:
             rows = list(csv.DictReader(fh))
@@ -62,6 +62,13 @@ def load_smiles(path, column="smiles", limit=None):
         smiles = [r[key] for r in rows if r.get(key)]
     else:
         smiles = [ln.strip().split()[0] for ln in lines]
+
+    from rdkit import Chem, RDLogger
+    RDLogger.DisableLog("rdApp.*")
+    kept = [s for s in smiles if s and Chem.MolFromSmiles(s) is not None]
+    if len(kept) != len(smiles):
+        print(f"dropped {len(smiles) - len(kept)} unparseable SMILES", file=sys.stderr)
+    smiles = kept
 
     # Deduplicate, preserving order: AiZynthFinder is expensive and repeated
     # molecules give the same answer.
