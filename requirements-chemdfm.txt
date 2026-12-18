@@ -1,0 +1,13 @@
+# Extra pins for the ChemDFM-R experiments, on top of requirements.txt.
+#
+#   pip install -r requirements.txt
+#   pip install -r requirements-chemdfm.txt
+#
+# requirements.txt pins transformers 4.32.1, which predates Qwen2 support
+# (added in 4.37). ChemDFM-R-14B is Qwen2ForCausalLM with no remote code, so
+# transformers has to supply the architecture itself and 4.32.1 cannot load
+# it. GP-MolFormer and the reward model ship their own modeling code, so they
+# are unaffected either way.
+
+transformers==4.44.2
+tokenizers==0.19.1
