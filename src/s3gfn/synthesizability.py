@@ -20,6 +20,7 @@ class SynthesizabilityEvaluator:
         sa_threshold: float = 3.0,
         env: str = "stock",
         max_steps: int = 2,
+        strict_cache: bool = False,
     ):
         if use_retrosynthesis:
             repo_root = Path(__file__).resolve().parents[2]
@@ -44,7 +45,9 @@ class SynthesizabilityEvaluator:
 
             with building_block_path.open() as file:
                 blocks = [line.split()[0] for line in file]
-            self.retrosynthesis_analyzer = MultiRetroSyntheticAnalyzer.create(protocols, blocks, num_workers=num_workers)
+            self.retrosynthesis_analyzer = MultiRetroSyntheticAnalyzer.create(
+                protocols, blocks, num_workers=num_workers, strict_cache=strict_cache
+            )
         else:
             self.retrosynthesis_analyzer = None
 
