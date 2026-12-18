@@ -64,11 +64,13 @@ class RetroSyntheticAnalyzer:
         blocks: list[str],
         approx: bool = True,
         max_decomposes: int = 2,
+        strict_cache: bool = False,
     ):
         self.protocols: list[Protocol] = protocols
         self.approx: bool = approx  # Fast analyzing
-        self.__cache_success: Cache = Cache(100_000)
-        self.__cache_fail: Cache = Cache(1_000_000)
+        self.strict_cache: bool = strict_cache
+        self.__cache_success: Cache = Cache(100_000, strict=strict_cache)
+        self.__cache_fail: Cache = Cache(1_000_000, strict=strict_cache)
         self.max_decomposes: int = max_decomposes
 
         # For Fast Search
@@ -97,7 +99,7 @@ class RetroSyntheticAnalyzer:
         if known_branches is not None:
             for _, tree in known_branches:
                 self.__min_depth = min(self.__min_depth, min(tree.iteration_depth()) + 1)
-        res = self.__dfs(smiles, 1, known_branches)
+        res, _ = self.__dfs(smiles, 1, known_branches)
         del self.__max_depth, self.__min_depth
         return res
 
@@ -132,25 +134,38 @@ class RetroSyntheticAnalyzer:
             return False
         return True
 
+    def approx_pruned(self, depth: int) -> bool:
+        """True if this depth was refused only because approx mode cut it short.
+
+        __min_depth is lowered during the run whenever a building block is found,
+        so a refusal against it depends on what other branches found first. A
+        None from that is "unknown", not "unsolvable".
+        """
+        return self.approx and (depth > self.__min_depth) and (depth <= self.__max_depth)
+
     def __dfs(
         self,
         smiles: str,
         depth: int,
         known_branches: list[tuple[RxnAction, RetroSynthesisTree]] | None = None,
-    ) -> RetroSynthesisTree | None:
+    ) -> tuple[RetroSynthesisTree | None, bool]:
+        """Returns (tree, pruned). pruned means approx mode cut the search short,
+        so a None tree is "unknown" rather than "unsolvable"."""
         # Check state
-        if (not self.check_depth(depth)) or (len(smiles) == 0):
-            return None
+        if not self.check_depth(depth):
+            return None, self.approx_pruned(depth)
+        if len(smiles) == 0:
+            return None, False
 
         # Load cache
         is_cached, cached_tree = self.from_cache(smiles, depth)
         if is_cached:
-            return cached_tree
+            return cached_tree, False
 
         # convert mol
         mol: Chem.Mol = Chem.MolFromSmiles(smiles)
         if mol is None:
-            return None
+            return None, False
 
         if known_branches is None:
             known_branches = []
@@ -159,6 +174,7 @@ class RetroSyntheticAnalyzer:
 
         # Run
         is_block = False
+        pruned = False
         for protocol in self.protocols:
             # pass if the protocol is in known branches
             if protocol.name in known_protocols:
@@ -174,19 +190,23 @@ class RetroSyntheticAnalyzer:
                     is_block = True
             elif protocol.action is RxnActionType.UniRxn:
                 if not self.check_depth(depth + 1):
+                    pruned = pruned or self.approx_pruned(depth + 1)
                     continue
                 for child_smi, *_ in protocol.rxn.reverse_smi(mol)[: self.max_decomposes]:
-                    child_tree = self.__dfs(child_smi, depth + 1)
+                    child_tree, child_pruned = self.__dfs(child_smi, depth + 1)
+                    pruned = pruned or child_pruned
                     if child_tree is not None:
                         bck_action = RxnAction(RxnActionType.UniRxn, protocol.name)
                         branches.append((bck_action, child_tree))
             elif protocol.action is RxnActionType.BiRxn:
                 if not self.check_depth(depth + 1):
+                    pruned = pruned or self.approx_pruned(depth + 1)
                     continue
                 for child_smi, block_smi in protocol.rxn.reverse_smi(mol)[: self.max_decomposes]:
                     block_idx = self.block_search(block_smi)
                     if block_idx is not None:
-                        child_tree = self.__dfs(child_smi, depth + 1)
+                        child_tree, child_pruned = self.__dfs(child_smi, depth + 1)
+                        pruned = pruned or child_pruned
                         if child_tree is not None:
                             bck_action = RxnAction(RxnActionType.BiRxn, protocol.name, block_smi, block_idx)
                             branches.append((bck_action, child_tree))
@@ -199,14 +219,32 @@ class RetroSyntheticAnalyzer:
 
         # update cache
         # if self.approx is True, we don't save cache for building blocks
-        if not (self.approx and is_block):
+        #
+        # strict_cache: never record a failure that came out of a pruned search,
+        # or one molecule's cut-off branches become the next molecule's verdict.
+        suppress = self.strict_cache and result is None and pruned
+        if not (self.approx and is_block) and not suppress:
             self.to_cache(smiles, depth, result)
-        return result
+        return result, pruned
 
 
 class Cache:
-    def __init__(self, max_size: int):
+    """Memo for the retrosynthesis search, keyed by SMILES and depth.
+
+    Depth counts down from the root, so a larger depth means less budget left.
+    The two halves generalise in opposite directions:
+
+        success   solvable at depth d    =>  solvable at every depth <= d
+        failure   unsolvable at depth d  =>  unsolvable at every depth >= d
+
+    The original code served both on h <= cached_h and stored failures with
+    max(), which is backwards for failures. strict=False keeps that behaviour
+    so earlier numbers stay reproducible. strict=True uses the rule above.
+    """
+
+    def __init__(self, max_size: int, strict: bool = False):
         self.max_size = max_size
+        self.strict = strict
         self.cache_valid: dict[str, tuple[int, RetroSynthesisTree]] = {}
         self.cache_invalid: dict[str, int] = {}
 
@@ -217,6 +255,9 @@ class Cache:
                 if len(self.cache_valid) >= self.max_size:
                     self.cache_valid.popitem()
                 self.cache_valid[smiles] = (height, tree)
+        elif self.strict:
+            # Keep the shallowest failure: most budget, strongest sound claim.
+            self.cache_invalid[smiles] = min(self.cache_invalid.get(smiles, height), height)
         else:
             self.cache_invalid[smiles] = max(self.cache_invalid.get(smiles, -1), height)
 
@@ -226,6 +267,11 @@ class Cache:
             cached_height, cached_tree = cache
             if height <= cached_height:
                 return True, cached_tree
+        if self.strict:
+            cached_height = self.cache_invalid.get(smiles, None)
+            if cached_height is not None and height >= cached_height:
+                return True, None
+            return False, None
         cached_height = self.cache_invalid.get(smiles, -1)
         if height <= cached_height:
             return True, None
@@ -246,8 +292,9 @@ class MultiRetroSyntheticAnalyzer:
         approx: bool = True,
         max_decomposes: int = 2,
         num_workers: int = 4,
+        strict_cache: bool = False,
     ):
-        analyzer = RetroSyntheticAnalyzer(protocols, blocks, approx, max_decomposes)
+        analyzer = RetroSyntheticAnalyzer(protocols, blocks, approx, max_decomposes, strict_cache)
         return cls(analyzer, num_workers)
 
     @staticmethod

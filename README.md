@@ -4,6 +4,8 @@
 
 Official implementation of the paper [_"Synthesizable SMILES via Soft-constrained GFlowNets with Rich Chemical Priors"_](https://arxiv.org/abs/2602.04119)
 
+This fork extends S3-GFN with a synthesizability reward model and a chemistry reasoning LLM. See the report *Extending S3-GFN* for results, and the "Reasoning LLM (ChemDFM-R)" section below for how to run those experiments.
+
 
 **TL;DR -** S3-GFN is a soft-constrained GFlowNet for synthesizable SMILES generation.
 
@@ -30,6 +32,7 @@ Major components introduced in this repository:
 
 - `src/s3gfn`: soft-constrained GFlowNet training for sEH and SBDD
 - `experiments/pmo`: sample-efficient molecule generation (adapt the implementation of the PMO benchmark)
+- `experiments/llm_generator`, `experiments/llm_operator`: a chemistry reasoning LLM as the generator and as a replay-buffer operator
 
 For inherited components, see `README_rxnflow.md`.
 
@@ -89,6 +92,24 @@ The name of `retro_env` should be matched with the name of directory under `data
 
 If you don't use retrosynthesis, synthesizability is defined based on SA scores with a threshold (defalut: 4.0).
 
+
+
+## Reasoning LLM (ChemDFM-R)
+
+ChemDFM-R-14B is used in two places: as the generator, and as an operator on the replay buffers.
+
+```bash
+pip install -r requirements-chemdfm.txt
+bash setup/06_download_chemdfm.sh
+```
+
+```bash
+mkdir -p logs
+sbatch experiments/llm_generator/trace_test.sbatch
+sbatch experiments/llm_operator/compare_operators.sbatch
+```
+
+See `experiments/llm_generator/` and `experiments/llm_operator/` for what each one measures and for the training-arm runs.
 
 
 ## SBDD With Uni-Dock
