@@ -340,7 +340,17 @@ class SynthSmilesTrainer():
 
         self.sa_evaluator = SAEvaluator()
         self.sa_threshold = configs.sa_threshold
-        self.synthesizability_evaluator = SynthesizabilityEvaluator(use_retrosynthesis=configs.use_retrosynthesis, env=configs.retro_env, max_steps=configs.retro_steps)
+        self.synthesizability_evaluator = SynthesizabilityEvaluator(
+            use_retrosynthesis=configs.use_retrosynthesis, env=configs.retro_env,
+            max_steps=configs.retro_steps, strict_cache=configs.retro_strict_cache)
+
+        # LLM repair operator. The molecules come from a pool built offline by
+        # experiments/llm_operator/build_pool.py, so no LLM loads here.
+        self.repair_pool_file = configs.repair_pool_file
+        self.operator_every = configs.operator_every
+        self.operator_warmup = configs.operator_warmup
+        self.operator_pairs = configs.operator_pairs
+        self._repair_pool = None
 
         self.rm_reward_shaping = getattr(configs, "rm_reward_shaping", False)
         self.rm_oversample = int(getattr(configs, "rm_oversample", 1))
@@ -548,7 +558,10 @@ class SynthSmilesTrainer():
 
             self.replay.add_batch(valid_seqs, valid_smiles, valid_reward, replay_synthesizability)
 
+            if self.repair_pool_file:
+                from s3gfn.llm_operator import refill_from_pool
 
+                refill_from_pool(self, step)
 
             self.model.train()
             ####### on-policy training with valid samples #######
@@ -974,6 +987,12 @@ if __name__ == "__main__":
     # rather than being passed off as "stock".
     parser.add_argument("--retro_env", type=str, default="stock", choices=["stock", "stock_inv", "stock_curated", "stock_hb", "stock_hb105", "zincfrag_hb", "zincfrag_curated"], help="retrosynthesis environment; must match a directory under data/envs")
     parser.add_argument("--retro_steps", type=int, default=2, help="maximum retrosynthesis steps")
+    parser.add_argument("--retro_strict_cache", action="store_true", help="sound failure-cache semantics in the retrosynthesis checker")
+
+    parser.add_argument("--repair_pool_file", type=str, default="", help="file of repaired molecules; giving one enables the repair operator")
+    parser.add_argument("--operator_every", type=int, default=50, help="run the repair operator every N steps")
+    parser.add_argument("--operator_warmup", type=int, default=100, help="first step at which the repair operator runs")
+    parser.add_argument("--operator_pairs", type=int, default=32, help="molecules taken from the pool per call")
 
     parser.add_argument("--reward_model_ckpt", type=str, default=None, help="checkpoint for the learned synthesizability reward model; its score multiplies the task reward")
     parser.add_argument("--no_metric_retro", action="store_true", help="skip the unbiased raw_synth_ratio retro call; removes measurement-only cost")

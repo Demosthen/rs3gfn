@@ -1,0 +1,35 @@
+{
+ "design": "repair",
+ "config": {
+  "design": "repair",
+  "target": 300,
+  "max_attempts": 2500,
+  "csv_glob": "outputs/seh-s3gfn-*/SEH/*_final.csv",
+  "model": "OpenDFM/ChemDFM-R-14B",
+  "retro_env": "zincfrag_hb",
+  "retro_steps": 3,
+  "workers": 8,
+  "batch_size": 8,
+  "max_new_tokens": 1024,
+  "tanimoto_min": 0.4,
+  "seed": 0,
+  "out": ""
+ },
+ "parent_pool": {
+  "candidates": 1346,
+  "confirmed": 939,
+  "confirm_rate": 0.6976225854383358
+ },
+ "attempts": 1536,
+ "accepted": 300,
+ "accept_rate": 0.1953125,
+ "elapsed_sec": 2170.0,
+ "operator": {
+  "operator_calls": 48,
+  "children_proposed": 1536,
+  "children_parsed": 1513,
+  "parse_rate": 0.9850260416666666,
+  "operator_seconds": 2076.7
+ },
+ "out": "repro/pools/repair_pool.smi"
+}
